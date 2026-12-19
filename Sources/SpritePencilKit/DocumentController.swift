@@ -118,11 +118,16 @@ public class DocumentController {
 
     weak public var undoManager: UndoManager? {
         didSet {
+            guard oldValue !== undoManager else { return }
+            // Pixel diffs are only valid for the canvas history that made them.
+            // Switching back after edits (possibly a trim) must not revive them.
+            oldValue?.removeAllActions(withTarget: self)
             // Whole-context replacements (rotate/trim) retain full canvases;
             // an unbounded stack would hold them all forever.
             undoManager?.levelsOfUndo = 50
         }
     }
+    @ObservationIgnored private var replayCompletion: AnyCancellable?
     let eventSubject = PassthroughSubject<Event, Never>()
 
     public init() { }
@@ -138,6 +143,9 @@ public class DocumentController {
     /// Installs the initial canvas. No undo is registered: loading a document
     /// is not an edit.
     public func loadContext(_ newContext: CGContext) {
+        undoManager?.removeAllActions(withTarget: self)
+        clearCurrentOperation()
+        clearMoveState()
         setSelectedArea(nil)
         context = newContext
         refresh()
@@ -165,9 +173,11 @@ public class DocumentController {
         if shouldFillPaths, tool is PencilTool {
             fillDrawnPath()
         }
-        if !currentOperationPixelPoints.isEmpty {
+        // Painting the same color (or erasing empty space) must not consume
+        // an undo step or throw away the redo stack.
+        if currentOperationPixelPoints.contains(where: { contextDataManager[$0.key] != $0.value }) {
             let pixels = currentOperationPixelPoints
-            undoManager?.registerUndo(withTarget: self) { target in
+            registerUndo { target in
                 target.archivedPaint(pixels: pixels)
             }
         }
@@ -178,18 +188,25 @@ public class DocumentController {
     /// Repaints the operation's pixels back to their previous colors (small
     /// strokes only) and discards the stroke state.
     public func cancelCurrentOperation() {
+        // Keep substantial interrupted strokes, but never lose their undo diff.
+        guard currentOperationIsCancelable else {
+            commitCurrentOperation()
+            return
+        }
+        let needsRefresh = moveBaseImage != nil || !currentOperationPixelPoints.isEmpty
+        revertCurrentOperation()
+        if needsRefresh { refresh() }
+    }
+
+    private func revertCurrentOperation() {
         // A canceled move drag has already blitted offsets into the context;
         // restore the drag-start snapshot.
         if moveBaseImage != nil {
             continueMove(delta: .zero)
             clearMoveState()
-            refresh()
         }
-        if currentOperationIsCancelable, !currentOperationPixelPoints.isEmpty {
-            for (point, previousColor) in currentOperationPixelPoints {
-                contextDataManager[point] = previousColor
-            }
-            refresh()
+        for (point, previousColor) in currentOperationPixelPoints {
+            contextDataManager[point] = previousColor
         }
         clearCurrentOperation()
     }
@@ -213,24 +230,44 @@ public class DocumentController {
     // MARK: - Undo
 
     public func undo() {
-        // Cleared first: the restored pixels won't match the marquee, and a
-        // replayed `archivedMove` must not lift the selection in `beginMove`.
-        setSelectedArea(nil)
+        cancelCurrentOperation()
         undoManager?.undo()
-        clearCurrentOperation()
-        refresh()
     }
     public func redo() {
-        setSelectedArea(nil)
+        cancelCurrentOperation()
         undoManager?.redo()
-        clearCurrentOperation()
-        refresh()
+    }
+
+    /// System commands call UndoManager directly, bypassing undo()/redo().
+    /// Prepare the canvas and finish the replay on that same path for all callers.
+    private func registerUndo(_ action: @escaping @MainActor (DocumentController) -> Void) {
+        undoManager?.registerUndo(withTarget: self) { target in
+            guard let manager = target.undoManager else { return }
+            // Never mix a gesture's temporary pixels into the inverse diff or
+            // let an old marquee turn a whole-canvas move into a selection move.
+            target.revertCurrentOperation()
+            target.setSelectedArea(nil)
+            action(target)
+
+            // canUndo/canRedo still include the group being replayed inside the
+            // handler. Sync the buttons when the manager finishes the entire group.
+            let name: Notification.Name = manager.isUndoing ? .NSUndoManagerDidUndoChange : .NSUndoManagerDidRedoChange
+            target.replayCompletion = NotificationCenter.default.publisher(for: name, object: manager)
+                .first()
+                .sink { [weak target] _ in
+                    target?.replayCompletion = nil
+                    target?.eventSubject.send(.refreshUndo)
+                }
+        }
     }
 
     // MARK: - Painting
 
     func simplePaint(colorComponents: ColorComponents, at point: PixelPoint) {
-        currentOperationPixelPoints[point] = contextDataManager[point]
+        // Mirrored stamps can hit the same pixel twice on a symmetry axis.
+        if currentOperationPixelPoints[point] == nil {
+            currentOperationPixelPoints[point] = contextDataManager[point]
+        }
         contextDataManager[point] = colorComponents
     }
 
@@ -242,11 +279,11 @@ public class DocumentController {
         }
 
         let inversePixels = currentOperationPixelPoints
-        undoManager?.registerUndo(withTarget: self) { target in
+        registerUndo { target in
             target.archivedPaint(pixels: inversePixels)
         }
         clearCurrentOperation()
-        eventSubject.send(.refreshUndo)
+        refresh()
     }
 
     public func brushPaint(colorComponents: ColorComponents, at point: PixelPoint, size: PixelSize, emitsUsedColor: Bool = true) {
@@ -396,18 +433,18 @@ public class DocumentController {
         let w = CGFloat(context.width)
         let h = CGFloat(context.height)
         let size = CGSize(width: w, height: h)
-        let dx = delta.width
-        let dy = delta.height
-
         if let selectionImage = moveSelectionImage, let backgroundImage = moveBackgroundImage, let selection = selectedArea {
             context.draw(backgroundImage, in: CGRect(origin: .zero, size: size))
             // CGContext is y-up, so the vertical offset is negated relative to
             // the touch delta (y-down).
-            context.draw(selectionImage, in: yUpRect(for: selection).offsetBy(dx: dx, dy: -dy))
+            context.draw(selectionImage, in: yUpRect(for: selection).offsetBy(dx: delta.width, dy: -delta.height))
             return
         }
 
-        // Second copy on each axis creates the seamless wrap-around while dragging.
+        // Keep the wrap reversible even when the drag leaves the canvas by
+        // more than a full tile. Selection moves above intentionally clip.
+        let dx = delta.width.truncatingRemainder(dividingBy: w)
+        let dy = delta.height.truncatingRemainder(dividingBy: h)
         let wrapX = dx + (0 < dx ? -1 : 1) * w
         let wrapY = dy + (0 < dy ? -1 : 1) * h
 
@@ -420,6 +457,7 @@ public class DocumentController {
     }
 
     public func commitMove(delta: CGSize) {
+        guard moveBaseImage != nil else { return }
         continueMove(delta: delta)
         let baseImage = moveBaseImage
         let movedSelection = moveSelectionImage != nil
@@ -435,7 +473,7 @@ public class DocumentController {
             // A selection move isn't its own inverse (it overwrites pixels and
             // clips at the edges), so undo restores the drag-start snapshot.
             if let baseImage {
-                undoManager?.registerUndo(withTarget: self) { target in
+                registerUndo { target in
                     target.archivedDraw(baseImage)
                 }
             }
@@ -445,7 +483,7 @@ public class DocumentController {
                 setSelectedArea(selection.offsetBy(dx: delta.width, dy: delta.height))
             }
         } else {
-            undoManager?.registerUndo(withTarget: self) { target in
+            registerUndo { target in
                 target.archivedMove(deltaPoint: CGSize(width: -delta.width, height: -delta.height))
             }
         }
@@ -460,12 +498,7 @@ public class DocumentController {
 
     func archivedMove(deltaPoint: CGSize) {
         beginMove()
-        continueMove(delta: deltaPoint)
-        moveBaseImage = nil
-
-        undoManager?.registerUndo(withTarget: self) { target in
-            target.archivedMove(deltaPoint: CGSize(width: -deltaPoint.width, height: -deltaPoint.height))
-        }
+        commitMove(delta: deltaPoint)
     }
 
     // MARK: - Shading
@@ -562,7 +595,7 @@ public class DocumentController {
         context.restoreGState()
 
         // Flipping again is its own inverse (and re-registers the redo).
-        undoManager?.registerUndo(withTarget: self) { (target) in
+        registerUndo { target in
             target.flip(vertically: vertically)
         }
         refresh()
@@ -586,10 +619,14 @@ public class DocumentController {
         // clockwise, left counter-clockwise. (The earlier implementation added a
         // leading axis flip, which composed with the turn into a *reflection* —
         // two Rights were a no-op instead of a 180° turn.)
+        // The new context stays live: moves and their inverses need its
+        // original coordinate system, not this one-time rotation.
+        newContext.saveGState()
         newContext.translateBy(x: h / 2, y: w / 2)
         newContext.rotate(by: direction == .right ? -.pi / 2 : .pi / 2)
         newContext.translateBy(x: -w / 2, y: -h / 2)
         newContext.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        newContext.restoreGState()
 
         // replaceContext registers the undo (it swaps the prior context back)
         // and announces the size change.
@@ -675,7 +712,7 @@ public class DocumentController {
         guard let previous = context.makeImage() else { return }
         context.clear()
         context.draw(image, in: CGRect(x: 0, y: 0, width: context.width, height: context.height))
-        undoManager?.registerUndo(withTarget: self) { (target) in
+        registerUndo { target in
             target.archivedDraw(previous)
         }
         refresh()
@@ -746,11 +783,11 @@ public class DocumentController {
         setSelectedArea(nil)
         let oldContext = context!
         context = newContext
-        refresh()
-        eventSubject.send(.canvasReplaced)
-        undoManager?.registerUndo(withTarget: self) { target in
+        registerUndo { target in
             target.replaceContext(with: oldContext)
         }
+        refresh()
+        eventSubject.send(.canvasReplaced)
     }
 
     public func export(scale: CGFloat, backgroundColor: UIColor? = nil) -> UIImage? {

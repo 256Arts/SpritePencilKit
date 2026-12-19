@@ -185,6 +185,162 @@ struct DocumentControllerTests {
 @MainActor
 struct OperationLifecycleTests {
 
+    @Test func systemUndoAndRedoUpdateCanvasAndToolbar() {
+        let controller = makeController(width: 3, height: 1)
+        let manager = UndoManager()
+        controller.undoManager = manager
+        let point = PixelPoint(x: 0, y: 0)
+        controller.pencilTool.apply(at: point, controller: controller)
+        controller.commitCurrentOperation()
+        controller.refresh()
+
+        var changes = 0
+        var canUndo = true
+        var canRedo = false
+        let subscription = controller.onEvent { event in
+            switch event {
+            case .drawingDidChange: changes += 1
+            case .refreshUndo:
+                canUndo = manager.canUndo
+                canRedo = manager.canRedo
+            default: break
+            }
+        }
+        defer { subscription.cancel() }
+
+        // Keyboard shortcuts and shake go straight to the document manager.
+        manager.undo()
+        #expect(controller.getColorComponents(at: point) == .clear)
+        #expect(changes == 1)
+        #expect(!canUndo && canRedo)
+        manager.redo()
+        #expect(controller.getColorComponents(at: point) == controller.toolColorComponents)
+        #expect(changes == 2)
+        #expect(canUndo && !canRedo)
+    }
+
+    @Test func firstRotationEnablesUndo() {
+        let controller = makeController(width: 3, height: 2)
+        let manager = UndoManager()
+        controller.undoManager = manager
+        var canUndo = false
+        let subscription = controller.onEvent { event in
+            if case .refreshUndo = event { canUndo = manager.canUndo }
+        }
+        defer { subscription.cancel() }
+        controller.rotate(to: .right)
+        #expect(canUndo)
+        manager.undo()
+        #expect(controller.context.width == 3)
+        #expect(!canUndo)
+    }
+
+    @Test func managerSwitchDropsOnlyThisCanvasHistory() {
+        let controller = makeController(width: 3, height: 2)
+        let document = UndoManager()
+        let manual = UndoManager()
+        let otherTarget = NSObject()
+        var undidOtherAction = false
+        document.registerUndo(withTarget: otherTarget) { _ in undidOtherAction = true }
+        controller.undoManager = document
+        controller.rotate(to: .right)
+        controller.undoManager = manual
+        controller.rotate(to: .left)
+        controller.undoManager = manual
+        #expect(manual.canUndo)
+        manual.undo()
+        #expect(manual.canRedo)
+        controller.undoManager = document
+        #expect(!manual.canRedo)
+        document.undo()
+        #expect(undidOtherAction)
+        #expect(controller.context.width == 2)
+        #expect(!document.canRedo)
+    }
+
+    @Test func systemUndoOfMoveIgnoresNewSelection() {
+        let controller = makeController(width: 4, height: 1)
+        let manager = UndoManager()
+        controller.undoManager = manager
+        let start = PixelPoint(x: 0, y: 0)
+        controller.contextDataManager[start] = controller.toolColorComponents
+        controller.beginMove()
+        controller.commitMove(delta: CGSize(width: 1, height: 0))
+        controller.setSelectedArea(CGRect(x: 2, y: 0, width: 1, height: 1))
+        manager.undo()
+        #expect(controller.selectedArea == nil)
+        #expect(controller.getColorComponents(at: start) == controller.toolColorComponents)
+        manager.redo()
+        #expect(controller.getColorComponents(at: PixelPoint(x: 1, y: 0)) == controller.toolColorComponents)
+    }
+
+    @Test func moveBeyondCanvasAfterRotationIsReversible() {
+        let controller = makeController(width: 3, height: 2)
+        controller.contextDataManager[PixelPoint(x: 0, y: 0)] = controller.toolColorComponents
+        controller.rotate(to: .right)
+        let start = PixelPoint(x: 1, y: 0)
+        #expect(controller.getColorComponents(at: start) == controller.toolColorComponents)
+        let manager = UndoManager()
+        controller.undoManager = manager
+        controller.beginMove()
+        controller.commitMove(delta: CGSize(width: 5, height: -4))
+        let end = PixelPoint(x: 0, y: 2)
+        #expect(controller.getColorComponents(at: end) == controller.toolColorComponents)
+        controller.undo()
+        #expect(controller.getColorComponents(at: start) == controller.toolColorComponents)
+        controller.redo()
+        #expect(controller.getColorComponents(at: end) == controller.toolColorComponents)
+    }
+
+    @Test func undoGestureDoesNotLeaveOrRedoAnAccidentalMark() {
+        let controller = makeController(width: 3, height: 1)
+        let manager = UndoManager()
+        controller.undoManager = manager
+        let stroke = PixelPoint(x: 0, y: 0)
+        let tap = PixelPoint(x: 1, y: 0)
+        controller.pencilTool.apply(at: stroke, controller: controller)
+        controller.commitCurrentOperation()
+        controller.beginCurrentOperation()
+        controller.pencilTool.apply(at: tap, controller: controller)
+        controller.undo()
+        #expect(controller.getColorComponents(at: tap) == .clear)
+        controller.redo()
+        #expect(controller.getColorComponents(at: stroke) == controller.toolColorComponents)
+        #expect(controller.getColorComponents(at: tap) == .clear)
+    }
+
+    @Test func interruptedLongStrokeRemainsUndoable() {
+        let controller = makeController(width: 10, height: 1)
+        let manager = UndoManager()
+        controller.undoManager = manager
+        controller.beginCurrentOperation()
+        for x in 0..<10 {
+            controller.pencilTool.apply(at: PixelPoint(x: x, y: 0), controller: controller)
+        }
+        controller.cancelCurrentOperation()
+        #expect(controller.getColorComponents(at: PixelPoint(x: 9, y: 0)) == controller.toolColorComponents)
+        #expect(manager.canUndo)
+        controller.undo()
+        #expect(controller.getColorComponents(at: PixelPoint(x: 9, y: 0)) == .clear)
+    }
+
+    @Test func symmetryAxisPreservesOriginalColorAndNoOpPreservesRedo() {
+        let controller = makeController(width: 3, height: 3)
+        let manager = UndoManager()
+        controller.undoManager = manager
+        controller.horizontalSymmetry = true
+        controller.verticalSymmetry = true
+        let center = PixelPoint(x: 1, y: 1)
+        controller.pencilTool.apply(at: center, controller: controller)
+        controller.commitCurrentOperation()
+        controller.undo()
+        #expect(controller.getColorComponents(at: center) == .clear)
+        controller.eraserTool.apply(at: center, controller: controller)
+        controller.commitCurrentOperation()
+        #expect(manager.canRedo)
+        #expect(!manager.canUndo)
+    }
+
     @Test func strokeCommitRegistersOneUndoableDiff() {
         let controller = makeController(width: 4, height: 4)
         let undoManager = UndoManager()
