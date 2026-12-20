@@ -1,11 +1,3 @@
-//
-//
-//  ZoomableUIView.swift
-//  SpritePencilKit
-//
-//  Created by 256 Arts on 2026-03-21.
-//
-
 import UIKit
 import Combine
 

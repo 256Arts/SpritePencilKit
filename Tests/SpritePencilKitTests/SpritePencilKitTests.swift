@@ -1,12 +1,7 @@
-//
-//  SpritePencilKitTests.swift
-//  Sprite Pencil
-//
 //  Regression coverage for the 1.6.2 correctness fixes (edge-of-canvas reads,
 //  the ColorComponents Hashable contract, buffer offset math, pixel-format
 //  preservation) and the 2.0 controller-owned operation lifecycle
 //  (commit/cancel/undo/redo without any views attached).
-//
 
 import Testing
 import UIKit

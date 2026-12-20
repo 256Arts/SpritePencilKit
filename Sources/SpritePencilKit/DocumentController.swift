@@ -1,11 +1,3 @@
-//
-//  DocumentController.swift
-//  Sprite Pencil
-//
-//  Created by Jayden Irwin on 2018-10-15.
-//  Copyright © 2018 Jayden Irwin. All rights reserved.
-//
-
 import Combine
 import UIKit
 import CoreImage.CIFilterBuiltins

@@ -1,11 +1,3 @@
-//
-//
-//  DrawGestureRecognizer.swift
-//  SpritePencilKit
-//
-//  Created by 256 Arts on 2026-03-22.
-//
-
 import UIKit
         
 class DrawGestureRecognizer: UILongPressGestureRecognizer {

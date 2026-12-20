@@ -1,11 +1,3 @@
-//
-//  ContextDataManager.swift
-//  Sprite Pencil
-//
-//  Created by Jayden Irwin on 2019-07-29.
-//  Copyright © 2019 Jayden Irwin. All rights reserved.
-//
-
 import CoreGraphics
 
 /// Bounds-checked pixel access to a BGRA (little-endian) drawing context's

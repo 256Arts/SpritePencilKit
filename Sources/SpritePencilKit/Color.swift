@@ -1,10 +1,3 @@
-//
-//  Color.swift
-//  Sprite Pencil
-//
-//  Created by Jayden Irwin on 2020-11-30.
-//
-
 import SwiftUI
 
 public extension Color {

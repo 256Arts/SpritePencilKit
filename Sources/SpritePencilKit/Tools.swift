@@ -1,11 +1,3 @@
-//
-//  Tools.swift
-//  Sprite Pencil
-//
-//  Created by Jayden Irwin on 2019-06-06.
-//  Copyright © 2019 Jayden Irwin. All rights reserved.
-//
-
 import CoreGraphics
 
 public enum BrushShape: String, CaseIterable, Equatable, Hashable {
